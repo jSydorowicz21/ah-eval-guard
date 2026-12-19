@@ -47,7 +47,7 @@ python -m unittest discover -s tests -v
 Or install as a local editable package to use the `ah-eval-guard` CLI entry point:
 
 ```bash
-python -m pip install --no-build-isolation --no-deps -e .
+python -m pip install --no-deps -e .
 ah-eval-guard --demo
 ```
 

@@ -29,10 +29,10 @@ jobs:
 
       - name: Smoke test CLI demo mode (table + JSON)
         run: |
-          PYTHONPATH=. python -m ah_eval_guard.cli --demo
+          PYTHONPATH=. python -m ah_eval_guard --demo
           PYTHONPATH=. python -m ah_eval_guard.cli --demo --json > /dev/null
 
       - name: Verify editable package install and console entry point
         run: |
-          python -m pip install --no-build-isolation --no-deps -e .
+          python -m pip install --no-deps -e .
           ah-eval-guard --demo --case po_discount_18
