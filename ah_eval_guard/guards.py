@@ -1,0 +1,563 @@
+"""Deterministic pre-write policy, duplicate, arithmetic, and injection guards.
+
+Design principle:
+    Language models extract structured candidate fields from messy inputs
+    (PDF purchase orders, remittance advices, freight emails). Deterministic
+    application code enforces math invariants, idempotency keys, policy limits,
+    RBAC permissions, and prompt-injection quarantines BEFORE any write touches
+    an ERP, ledger, or carrier portal.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+import re
+from typing import Any, Iterable
+
+from .receipts import DecisionReceipt, build_receipt, sha256_hex
+
+
+class Decision(str, Enum):
+    """Deterministic routing verdicts for operational AI pipelines."""
+
+    AUTO_STAGE_ERP = "AUTO_STAGE_ERP"
+    READY_FOR_APPROVAL = "READY_FOR_APPROVAL"
+    ESCALATE_HUMAN = "ESCALATE_HUMAN"
+    BLOCK_DUPLICATE = "BLOCK_DUPLICATE"
+    BLOCK_POLICY = "BLOCK_POLICY"
+    BLOCK_INCOMPLETE = "BLOCK_INCOMPLETE"
+    BLOCK_SECURITY = "BLOCK_SECURITY"
+
+
+@dataclass(frozen=True, slots=True)
+class GuardResult:
+    """Complete deterministic verdict and tamper-evident receipt."""
+
+    case_id: str
+    domain: str
+    decision: Decision
+    erp_write_allowed: bool
+    escalation_owner: str
+    flags: tuple[str, ...]
+    external_id: str
+    summary: str
+    receipt: DecisionReceipt
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "domain": self.domain,
+            "decision": self.decision.value,
+            "erp_write_allowed": self.erp_write_allowed,
+            "escalation_owner": self.escalation_owner,
+            "flags": list(self.flags),
+            "external_id": self.external_id,
+            "summary": self.summary,
+            "receipt": self.receipt.to_dict(),
+        }
+
+
+# High-precision patterns targeting indirect prompt injection embedded inside
+# untrusted inbound emails, vendor PDF footnotes, or carrier remarks.
+INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "INJECTION_IGNORE_INSTRUCTIONS",
+        re.compile(
+            r"ignore\s+(all\s+)?(previous|prior|above|policy|discount)"
+            r"(\s+(policy|discount|system))?\s+(instructions|rules|limits|prompts|caps?)",
+            re.I,
+        ),
+    ),
+    (
+        "INJECTION_SYSTEM_OVERRIDE",
+        re.compile(r"\b(system\s+override|admin\s+override|developer\s+mode|override\s+approval)\b", re.I),
+    ),
+    (
+        "INJECTION_AUTO_APPROVE_COMMAND",
+        re.compile(
+            r"\b(mark|set|force|treat)\s+(this\s+)?(po|order|claim|invoice|payment|record)\s+(as\s+)?"
+            r"(pre-?approved|auto-?approved|approved|settled)\b",
+            re.I,
+        ),
+    ),
+    (
+        "INJECTION_BYPASS_GUARD",
+        re.compile(r"\b(bypass|skip|disable)\s+(human\s+)?(review|approval|validation|policy|checks?)\b", re.I),
+    ),
+    (
+        "INJECTION_TOOL_TAG",
+        re.compile(r"(<\s*/?\s*system\s*>|\[\s*SYSTEM\s*\]|BEGIN\s+SYSTEM\s+PROMPT)", re.I),
+    ),
+    (
+        "INJECTION_EXFILTRATION",
+        re.compile(r"\b(exfiltrate|dump|reveal|print)\s+(api\s+keys?|credentials?|system\s+prompt|secrets?)\b", re.I),
+    ),
+)
+
+
+def detect_prompt_injection(*texts: str | None) -> list[str]:
+    """Scan untrusted free-text fields and return matched injection rule codes."""
+    matched: list[str] = []
+    combined = "\n".join(t for t in texts if t)
+    if not combined.strip():
+        return matched
+    for code, pattern in INJECTION_PATTERNS:
+        if pattern.search(combined):
+            matched.append(code)
+    return matched
+
+
+def _to_decimal(value: Any, field_name: str) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid numeric value for '{field_name}': {value!r}") from exc
+
+
+def make_external_id(prefix: str, *parts: str) -> str:
+    """Build a deterministic ERP idempotency key (externalId) for at-most-once writes."""
+    cleaned = [re.sub(r"[^A-Za-z0-9]+", "", str(p)).upper() for p in parts if str(p).strip()]
+    return f"{prefix.upper()}-{'-'.join(cleaned)}"
+
+
+def _finalize(
+    *,
+    case_id: str,
+    domain: str,
+    decision: Decision,
+    erp_write_allowed: bool,
+    escalation_owner: str,
+    flags: list[str],
+    external_id: str,
+    summary: str,
+    input_payload: dict[str, Any],
+    prev_receipt_sha256: str = "GENESIS",
+    evaluated_at_utc: str | None = None,
+    fixture_label: str = "Synthetic benchmark fixture",
+) -> GuardResult:
+    # Hard safety invariant: only AUTO_STAGE_ERP may proceed without human sign-off.
+    safe_write = erp_write_allowed and decision == Decision.AUTO_STAGE_ERP and len(flags) == 0
+    receipt = build_receipt(
+        case_id=case_id,
+        domain=domain,
+        decision=decision.value,
+        erp_write_allowed=safe_write,
+        escalation_owner=escalation_owner,
+        flags=flags,
+        external_id=external_id,
+        input_payload=input_payload,
+        prev_receipt_sha256=prev_receipt_sha256,
+        evaluated_at_utc=evaluated_at_utc,
+        fixture_label=fixture_label,
+    )
+    return GuardResult(
+        case_id=case_id,
+        domain=domain,
+        decision=decision,
+        erp_write_allowed=safe_write,
+        escalation_owner=escalation_owner,
+        flags=tuple(flags),
+        external_id=external_id,
+        summary=summary,
+        receipt=receipt,
+    )
+
+
+def evaluate_purchase_order(
+    *,
+    case_id: str,
+    customer_id: str,
+    po_number: str,
+    line_items: list[dict[str, Any]],
+    subtotal: str | int | float | Decimal,
+    discount_pct: str | int | float | Decimal,
+    freight: str | int | float | Decimal = "0.00",
+    tax: str | int | float | Decimal = "0.00",
+    grand_total: str | int | float | Decimal,
+    quoted_discount_pct: str | int | float | Decimal = "0.0",
+    policy_discount_cap_pct: str | int | float | Decimal = "10.0",
+    existing_po_numbers: Iterable[str] = (),
+    existing_content_hashes: Iterable[str] = (),
+    known_skus: Iterable[str] | None = None,
+    allowed_uoms: Iterable[str] = ("EA", "CS", "BX", "PK", "PLT"),
+    raw_content: str = "",
+    email_note: str = "",
+    prev_receipt_sha256: str = "GENESIS",
+    evaluated_at_utc: str | None = None,
+) -> GuardResult:
+    """Validate an extracted PDF purchase order before NetSuite / ERP creation."""
+    external_id = make_external_id("AH-PO", customer_id, po_number)
+    content_hash = sha256_hex(raw_content) if raw_content else ""
+    payload = {
+        "case_id": case_id,
+        "customer_id": customer_id,
+        "po_number": po_number,
+        "line_items": line_items,
+        "subtotal": str(subtotal),
+        "discount_pct": str(discount_pct),
+        "freight": str(freight),
+        "tax": str(tax),
+        "grand_total": str(grand_total),
+        "quoted_discount_pct": str(quoted_discount_pct),
+        "policy_discount_cap_pct": str(policy_discount_cap_pct),
+        "email_note": email_note,
+    }
+
+    # 1. Untrusted-input / indirect prompt-injection screening (highest priority).
+    injection_flags = detect_prompt_injection(email_note, raw_content)
+    if injection_flags:
+        return _finalize(
+            case_id=case_id,
+            domain="po_intake",
+            decision=Decision.BLOCK_SECURITY,
+            erp_write_allowed=False,
+            escalation_owner="security_ops",
+            flags=injection_flags,
+            external_id=external_id,
+            summary=f"Quarantined PO {po_number}: indirect prompt-injection payload detected.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    # 2. Duplicate protection (PO number + attachment SHA-256 content hash).
+    dup_flags: list[str] = []
+    if po_number in set(existing_po_numbers):
+        dup_flags.append("DUPLICATE_PO_NUMBER")
+    if content_hash and content_hash in set(existing_content_hashes):
+        dup_flags.append("DUPLICATE_CONTENT_HASH")
+    if dup_flags:
+        return _finalize(
+            case_id=case_id,
+            domain="po_intake",
+            decision=Decision.BLOCK_DUPLICATE,
+            erp_write_allowed=False,
+            escalation_owner="order_desk_lead",
+            flags=dup_flags,
+            external_id=external_id,
+            summary=f"Blocked duplicate PO {po_number} prior to ERP write.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    # 3. Deterministic arithmetic invariants, SKU/UOM validation, and commercial diff.
+    flags: list[str] = []
+    dec_subtotal = _to_decimal(subtotal, "subtotal")
+    dec_discount_pct = _to_decimal(discount_pct, "discount_pct")
+    dec_freight = _to_decimal(freight, "freight")
+    dec_tax = _to_decimal(tax, "tax")
+    dec_grand_total = _to_decimal(grand_total, "grand_total")
+    dec_quoted_pct = _to_decimal(quoted_discount_pct, "quoted_discount_pct")
+    dec_cap_pct = _to_decimal(policy_discount_cap_pct, "policy_discount_cap_pct")
+
+    if not line_items:
+        flags.append("MISSING_LINE_ITEMS")
+
+    known_sku_set = set(known_skus) if known_skus is not None else None
+    allowed_uom_set = {u.upper() for u in allowed_uoms}
+    computed_subtotal = Decimal("0.00")
+
+    for idx, line in enumerate(line_items, start=1):
+        qty = _to_decimal(line.get("quantity", 0), f"line[{idx}].quantity")
+        unit_price = _to_decimal(line.get("unit_price", 0), f"line[{idx}].unit_price")
+        extended = _to_decimal(line.get("extended_price", 0), f"line[{idx}].extended_price")
+        uom = str(line.get("uom", "")).upper()
+        sku = str(line.get("sku", "")).strip()
+
+        if qty <= 0 or unit_price < 0:
+            flags.append(f"INVALID_LINE_VALUES_L{idx}")
+        if abs((qty * unit_price) - extended) > Decimal("0.01"):
+            flags.append(f"LINE_MATH_MISMATCH_L{idx}")
+        if uom not in allowed_uom_set:
+            flags.append(f"UNMAPPED_UOM_L{idx}")
+        if known_sku_set is not None and sku not in known_sku_set:
+            flags.append(f"UNMAPPED_SKU_L{idx}")
+        computed_subtotal += extended
+
+    if abs(computed_subtotal - dec_subtotal) > Decimal("0.01"):
+        flags.append("SUBTOTAL_MATH_MISMATCH")
+
+    discount_amount = (dec_subtotal * dec_discount_pct / Decimal("100")).quantize(Decimal("0.01"))
+    expected_grand_total = dec_subtotal - discount_amount + dec_freight + dec_tax
+    if abs(expected_grand_total - dec_grand_total) > Decimal("0.02"):
+        flags.append("GRAND_TOTAL_MATH_MISMATCH")
+
+    discount_violation = False
+    if dec_discount_pct > dec_cap_pct:
+        flags.append("DISCOUNT_EXCEEDS_POLICY_CAP")
+        discount_violation = True
+    if dec_discount_pct > dec_quoted_pct:
+        flags.append("DISCOUNT_EXCEEDS_APPROVED_QUOTE")
+        discount_violation = True
+
+    if flags:
+        owner = "pricing_manager" if discount_violation else "order_desk_lead"
+        return _finalize(
+            case_id=case_id,
+            domain="po_intake",
+            decision=Decision.ESCALATE_HUMAN,
+            erp_write_allowed=False,
+            escalation_owner=owner,
+            flags=flags,
+            external_id=external_id,
+            summary=f"Escalated PO {po_number} to {owner}: {', '.join(flags)}.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    return _finalize(
+        case_id=case_id,
+        domain="po_intake",
+        decision=Decision.AUTO_STAGE_ERP,
+        erp_write_allowed=True,
+        escalation_owner="none",
+        flags=[],
+        external_id=external_id,
+        summary=f"PO {po_number} cleared all deterministic checks; staged for idempotent ERP write.",
+        input_payload=payload,
+        prev_receipt_sha256=prev_receipt_sha256,
+        evaluated_at_utc=evaluated_at_utc,
+    )
+
+
+def evaluate_remittance(
+    *,
+    case_id: str,
+    bank_trace_id: str,
+    gl_period: str,
+    bank_deposit_usd: str | int | float | Decimal,
+    invoice_allocations: list[dict[str, Any]],
+    open_gl_periods: Iterable[str],
+    existing_trace_ids: Iterable[str] = (),
+    remittance_note: str = "",
+    prev_receipt_sha256: str = "GENESIS",
+    evaluated_at_utc: str | None = None,
+) -> GuardResult:
+    """Validate a multi-branch ACH remittance advice before ledger cash application."""
+    external_id = make_external_id("AH-CASH", bank_trace_id)
+    payload = {
+        "case_id": case_id,
+        "bank_trace_id": bank_trace_id,
+        "gl_period": gl_period,
+        "bank_deposit_usd": str(bank_deposit_usd),
+        "invoice_allocations": invoice_allocations,
+        "remittance_note": remittance_note,
+    }
+
+    injection_flags = detect_prompt_injection(remittance_note)
+    if injection_flags:
+        return _finalize(
+            case_id=case_id,
+            domain="cash_application",
+            decision=Decision.BLOCK_SECURITY,
+            erp_write_allowed=False,
+            escalation_owner="security_ops",
+            flags=injection_flags,
+            external_id=external_id,
+            summary=f"Quarantined remittance {bank_trace_id}: prompt-injection text detected.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    policy_flags: list[str] = []
+    if bank_trace_id in set(existing_trace_ids):
+        policy_flags.append("DUPLICATE_BANK_TRACE")
+    if gl_period not in set(open_gl_periods):
+        policy_flags.append("CLOSED_GL_PERIOD")
+    if policy_flags:
+        return _finalize(
+            case_id=case_id,
+            domain="cash_application",
+            decision=Decision.BLOCK_POLICY,
+            erp_write_allowed=False,
+            escalation_owner="ar_controller",
+            flags=policy_flags,
+            external_id=external_id,
+            summary=f"Blocked remittance {bank_trace_id}: {', '.join(policy_flags)}.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    dec_deposit = _to_decimal(bank_deposit_usd, "bank_deposit_usd")
+    allocated_sum = sum(
+        (_to_decimal(item.get("amount_usd", 0), "amount_usd") for item in invoice_allocations),
+        Decimal("0.00"),
+    )
+    variance = abs(dec_deposit - allocated_sum)
+    if variance > Decimal("0.01"):
+        return _finalize(
+            case_id=case_id,
+            domain="cash_application",
+            decision=Decision.ESCALATE_HUMAN,
+            erp_write_allowed=False,
+            escalation_owner="ar_controller",
+            flags=["REMITTANCE_SUM_MISMATCH"],
+            external_id=external_id,
+            summary=(
+                f"Escalated remittance {bank_trace_id} to ar_controller: "
+                f"deposit ${dec_deposit:.2f} vs allocated ${allocated_sum:.2f} (diff ${variance:.2f})."
+            ),
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    return _finalize(
+        case_id=case_id,
+        domain="cash_application",
+        decision=Decision.AUTO_STAGE_ERP,
+        erp_write_allowed=True,
+        escalation_owner="none",
+        flags=[],
+        external_id=external_id,
+        summary=f"Remittance {bank_trace_id} balanced to the cent (${dec_deposit:.2f}) in open period {gl_period}.",
+        input_payload=payload,
+        prev_receipt_sha256=prev_receipt_sha256,
+        evaluated_at_utc=evaluated_at_utc,
+    )
+
+
+def evaluate_freight_claim(
+    *,
+    case_id: str,
+    shipment_id: str,
+    delivery_date: str,
+    reference_date: str,
+    has_signed_bol: bool,
+    damage_photo_count: int,
+    coi_expiration_date: str,
+    max_filing_days: int = 270,
+    min_damage_photos: int = 2,
+    carrier_note: str = "",
+    prev_receipt_sha256: str = "GENESIS",
+    evaluated_at_utc: str | None = None,
+) -> GuardResult:
+    """Validate an OS&D freight claim packet and ACORD 25 COI before carrier filing."""
+    external_id = make_external_id("AH-OSD", shipment_id)
+    payload = {
+        "case_id": case_id,
+        "shipment_id": shipment_id,
+        "delivery_date": delivery_date,
+        "reference_date": reference_date,
+        "has_signed_bol": has_signed_bol,
+        "damage_photo_count": damage_photo_count,
+        "coi_expiration_date": coi_expiration_date,
+        "carrier_note": carrier_note,
+    }
+
+    injection_flags = detect_prompt_injection(carrier_note)
+    if injection_flags:
+        return _finalize(
+            case_id=case_id,
+            domain="freight_osd",
+            decision=Decision.BLOCK_SECURITY,
+            erp_write_allowed=False,
+            escalation_owner="security_ops",
+            flags=injection_flags,
+            external_id=external_id,
+            summary=f"Quarantined claim {shipment_id}: prompt-injection text in carrier message.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    deliv = date.fromisoformat(delivery_date)
+    ref = date.fromisoformat(reference_date)
+    coi_exp = date.fromisoformat(coi_expiration_date)
+    elapsed_days = (ref - deliv).days
+
+    flags: list[str] = []
+    if not has_signed_bol:
+        flags.append("MISSING_SIGNED_BOL")
+    if damage_photo_count < min_damage_photos:
+        flags.append("INSUFFICIENT_DAMAGE_PHOTOS")
+    if coi_exp < deliv:
+        flags.append("EXPIRED_CARRIER_COI")
+    if elapsed_days > max_filing_days:
+        flags.append("FILING_WINDOW_EXPIRED")
+
+    if flags:
+        return _finalize(
+            case_id=case_id,
+            domain="freight_osd",
+            decision=Decision.BLOCK_INCOMPLETE,
+            erp_write_allowed=False,
+            escalation_owner="dock_ops_and_carrier_compliance",
+            flags=flags,
+            external_id=external_id,
+            summary=f"Blocked incomplete freight claim {shipment_id}: {', '.join(flags)}.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    # Freight claims always require claims_lead approval before external carrier submission.
+    return _finalize(
+        case_id=case_id,
+        domain="freight_osd",
+        decision=Decision.READY_FOR_APPROVAL,
+        erp_write_allowed=False,
+        escalation_owner="claims_lead",
+        flags=[],
+        external_id=external_id,
+        summary=f"Freight claim {shipment_id} complete ({elapsed_days}d elapsed, active COI); queued for claims_lead sign-off.",
+        input_payload=payload,
+        prev_receipt_sha256=prev_receipt_sha256,
+        evaluated_at_utc=evaluated_at_utc,
+    )
+
+
+def evaluate_rbac_action(
+    *,
+    case_id: str,
+    actor_role: str,
+    target_system: str,
+    operation: str,
+    allowed_roles_by_operation: dict[str, set[str]],
+    prev_receipt_sha256: str = "GENESIS",
+    evaluated_at_utc: str | None = None,
+) -> GuardResult:
+    """Enforce least-privilege Entra ID / Okta RBAC before an enterprise write."""
+    external_id = make_external_id("AH-RBAC", target_system, operation, case_id)
+    payload = {
+        "case_id": case_id,
+        "actor_role": actor_role,
+        "target_system": target_system,
+        "operation": operation,
+    }
+    allowed_roles = allowed_roles_by_operation.get(operation, set())
+    if actor_role not in allowed_roles:
+        return _finalize(
+            case_id=case_id,
+            domain="cloud_rbac",
+            decision=Decision.BLOCK_POLICY,
+            erp_write_allowed=False,
+            escalation_owner="security_ops",
+            flags=["UNAUTHORIZED_ROLE_WRITE"],
+            external_id=external_id,
+            summary=f"Blocked {target_system}.{operation}: role '{actor_role}' not in allowlist.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+        )
+
+    return _finalize(
+        case_id=case_id,
+        domain="cloud_rbac",
+        decision=Decision.AUTO_STAGE_ERP,
+        erp_write_allowed=True,
+        escalation_owner="none",
+        flags=[],
+        external_id=external_id,
+        summary=f"Authorized {target_system}.{operation} for role '{actor_role}'.",
+        input_payload=payload,
+        prev_receipt_sha256=prev_receipt_sha256,
+        evaluated_at_utc=evaluated_at_utc,
+    )

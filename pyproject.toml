@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ah-eval-guard"
+version = "0.1.0"
+description = "Zero-dependency deterministic pre-write policy guards, prompt-injection screening, and SHA-256 decision receipts for ERP, finance, and operations AI workflows."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Jonathan Sydorowicz", email = "hello@automatichours.ai" },
+  { name = "Steven Gordon", email = "hello@automatichours.ai" },
+]
+keywords = [
+  "ai-evaluation",
+  "deterministic-guards",
+  "erp-integration",
+  "netsuite",
+  "prompt-injection",
+  "decision-receipts",
+  "nist-ai-rmf",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://automatichours.ai/"
+Repository = "https://github.com/jSydorowicz21/ah-eval-guard"
+Issues = "https://github.com/jSydorowicz21/ah-eval-guard/issues"
+Documentation = "https://automatichours.ai/guides.html"
+Samples = "https://automatichours.ai/samples.html"
+
+[project.scripts]
+ah-eval-guard = "ah_eval_guard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ah_eval_guard*"]
