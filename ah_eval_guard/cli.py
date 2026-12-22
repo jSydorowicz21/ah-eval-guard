@@ -19,6 +19,7 @@ from .guards import (
 from .receipts import verify_receipt_chain
 
 DEMO_TIMESTAMP_UTC = "2026-12-19T15:00:00Z"
+DEMO_FIXTURE_LABEL = "Synthetic benchmark fixture"
 
 
 def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
@@ -64,6 +65,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 known_skus=known_skus,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -90,6 +92,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 known_skus=known_skus,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -120,6 +123,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 known_skus=known_skus,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -146,6 +150,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 known_skus=known_skus,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -177,6 +182,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 known_skus=known_skus,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -197,6 +203,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 existing_trace_ids=existing_traces,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -216,6 +223,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 existing_trace_ids=existing_traces,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -232,6 +240,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 existing_trace_ids=existing_traces,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -248,6 +257,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 coi_expiration_date="2026-08-15",
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
         (
@@ -262,6 +272,7 @@ def run_demo_suite(case_filter: str | None = None) -> dict[str, Any]:
                 allowed_roles_by_operation=rbac_allowlist,
                 prev_receipt_sha256=prev,
                 evaluated_at_utc=DEMO_TIMESTAMP_UTC,
+                fixture_label=DEMO_FIXTURE_LABEL,
             ),
         ),
     ]

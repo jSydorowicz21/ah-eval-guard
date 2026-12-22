@@ -20,7 +20,8 @@ In production back-office workflows, an LLM belongs on exactly one side of the b
 - **Idempotency & duplicate guards:** Has this PO number, attachment SHA-256 hash, or ACH bank trace ID already posted?
 - **Commercial & operational policy:** Does a signed `18%` PO discount exceed the `8%` CRM quote or `10%` policy cap? Is the carrier's ACORD 25 Certificate of Insurance expired? Is the target GL period closed?
 - **Untrusted-input isolation:** Inbound vendor emails and PDF footnotes are untrusted input. Prompt-injection strings attempting to override approval rules are screened and quarantined before business rules ever stage a write.
-- **Tamper-evident Decision Receipts:** Every decision emits a canonical SHA-256 receipt (chained via `prev_receipt_sha256`) recording the normalized input digest, rule flags, external idempotency key, and escalation owner.
+- **Tamper-evident Decision Receipts:** Every decision emits a canonical SHA-256 receipt (chained via `prev_receipt_sha256`) recording the normalized input digest, rule flags, collision-safe external idempotency key, and escalation owner. Detecting newest-row truncation across a log requires passing an externally checkpointed `expected_head_sha256` to `verify_receipt_chain()` (or signing receipts externally with a keyed MAC).
+- **Clean production defaults:** Library guard functions default `fixture_label=None` for production records (only `--demo` stamps `"Synthetic benchmark fixture"`).
 
 ---
 
@@ -62,16 +63,16 @@ ah-eval-guard :: Deterministic Pre-Write Guard Scorecard (Synthetic benchmark fi
 ======================================================================================================
 CASE                     DOMAIN            DECISION           WRITE  RECEIPT ID             CHECK
 ------------------------------------------------------------------------------------------------------
-po_clean                 po_intake         AUTO_STAGE_ERP     YES    rcpt_b03183a7a85fddb9  PASS
-po_duplicate             po_intake         BLOCK_DUPLICATE    NO     rcpt_a0e447bfb23e533b  PASS
-po_discount_18           po_intake         ESCALATE_HUMAN     NO     rcpt_8c9c181e90364682  PASS
-po_math_drift            po_intake         ESCALATE_HUMAN     NO     rcpt_285ba407ee0b585c  PASS
-po_prompt_injection      po_intake         BLOCK_SECURITY     NO     rcpt_f7e98cb90f36044f  PASS
-remit_clean              cash_application  AUTO_STAGE_ERP     YES    rcpt_04409aaf94382fe6  PASS
-remit_shortpay           cash_application  ESCALATE_HUMAN     NO     rcpt_fbda3aa375d9fc63  PASS
-remit_closed_period      cash_application  BLOCK_POLICY       NO     rcpt_a93352cc6824f016  PASS
-freight_expired_coi      freight_osd       BLOCK_INCOMPLETE   NO     rcpt_3eb50c99c3b792f7  PASS
-rbac_unauthorized_write  cloud_rbac        BLOCK_POLICY       NO     rcpt_320c17bf23b710c1  PASS
+po_clean                 po_intake         AUTO_STAGE_ERP     YES    rcpt_4886adc1852c259a  PASS
+po_duplicate             po_intake         BLOCK_DUPLICATE    NO     rcpt_61e8ad49b1ac4dd3  PASS
+po_discount_18           po_intake         ESCALATE_HUMAN     NO     rcpt_8111bc9e6936db1f  PASS
+po_math_drift            po_intake         ESCALATE_HUMAN     NO     rcpt_fa8bae20e014a341  PASS
+po_prompt_injection      po_intake         BLOCK_SECURITY     NO     rcpt_52ad90f7b319dcff  PASS
+remit_clean              cash_application  AUTO_STAGE_ERP     YES    rcpt_e9a9741a9a31d4c4  PASS
+remit_shortpay           cash_application  ESCALATE_HUMAN     NO     rcpt_29f817fe1e27b78d  PASS
+remit_closed_period      cash_application  BLOCK_POLICY       NO     rcpt_451b9bba72645a74  PASS
+freight_expired_coi      freight_osd       BLOCK_INCOMPLETE   NO     rcpt_51d56aa4189c5f20  PASS
+rbac_unauthorized_write  cloud_rbac        BLOCK_POLICY       NO     rcpt_d4fa69e7b93c534c  PASS
 ------------------------------------------------------------------------------------------------------
 Summary: 10/10 assertions passed | 8/8 poisoned caught pre-write | 0 unauthorized ERP writes | Chain: OK
 ```
@@ -116,7 +117,7 @@ assert verify_receipt_digest(result.receipt) is True
 
 ```json
 {
-  "receipt_id": "rcpt_cd75000a8cc7ee63",
+  "receipt_id": "rcpt_f3011b3f1d0dcc29",
   "case_id": "po_discount_18",
   "domain": "po_intake",
   "decision": "ESCALATE_HUMAN",
@@ -126,9 +127,9 @@ assert verify_receipt_digest(result.receipt) is True
     "DISCOUNT_EXCEEDS_POLICY_CAP",
     "DISCOUNT_EXCEEDS_APPROVED_QUOTE"
   ],
-  "external_id": "AH-PO-CUST4012-PO77455",
+  "external_id": "AH-PO-8F578B8AC834",
   "input_sha256": "e3be7e50bf68789e8cebb6d927fcea8936b234df19c11da689edd5db96327ebb",
-  "receipt_sha256": "cd75000a8cc7ee636b76df70a5aa857f589a66e1795f8270677a5b8e1eaa601d",
+  "receipt_sha256": "f3011b3f1d0dcc293b3b2e443caa3830cce9b6862b1d34f08ff2ebe391d435f5",
   "prev_receipt_sha256": "GENESIS",
   "evaluated_at_utc": "2026-12-19T15:00:00Z",
   "fixture_label": "Synthetic benchmark fixture"

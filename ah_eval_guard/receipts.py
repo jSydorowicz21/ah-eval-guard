@@ -3,6 +3,12 @@
 Every evaluated record emits a canonical, tamper-evident decision receipt
 linking the normalized input payload digest, deterministic policy flags,
 escalation owner, and optional hash-chain link to the prior receipt.
+
+Tamper-detection boundary:
+    `verify_receipt_chain()` detects mid-chain edits or deletions across a
+    receipt sequence. Detecting truncation of the newest receipt requires
+    passing an externally checkpointed `expected_head_sha256` (or signing
+    receipts externally with a keyed MAC).
 """
 
 from __future__ import annotations
@@ -11,6 +17,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
+import hmac
 import json
 from typing import Any
 
@@ -40,7 +47,7 @@ def sha256_hex(data: str | bytes) -> str:
 
 @dataclass(frozen=True, slots=True)
 class DecisionReceipt:
-    """Immutable audit receipt produced for every guard evaluation."""
+    """Tamper-evident audit receipt produced for every guard evaluation."""
 
     receipt_id: str
     case_id: str
@@ -54,7 +61,7 @@ class DecisionReceipt:
     receipt_sha256: str
     prev_receipt_sha256: str
     evaluated_at_utc: str
-    fixture_label: str = "Synthetic benchmark fixture"
+    fixture_label: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -74,7 +81,7 @@ def _receipt_core_payload(
     input_sha256: str,
     prev_receipt_sha256: str,
     evaluated_at_utc: str,
-    fixture_label: str,
+    fixture_label: str | None,
 ) -> dict[str, Any]:
     return {
         "case_id": case_id,
@@ -103,7 +110,7 @@ def build_receipt(
     input_payload: Any,
     prev_receipt_sha256: str = "GENESIS",
     evaluated_at_utc: str | None = None,
-    fixture_label: str = "Synthetic benchmark fixture",
+    fixture_label: str | None = None,
 ) -> DecisionReceipt:
     """Create a deterministic SHA-256 DecisionReceipt for an evaluated case."""
     timestamp = evaluated_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -158,13 +165,21 @@ def verify_receipt_digest(receipt: DecisionReceipt) -> bool:
     )
     expected_digest = sha256_hex(canonical_json(core))
     return (
-        receipt.receipt_sha256 == expected_digest
+        hmac.compare_digest(receipt.receipt_sha256, expected_digest)
         and receipt.receipt_id == f"rcpt_{expected_digest[:16]}"
     )
 
 
-def verify_receipt_chain(receipts: list[DecisionReceipt]) -> tuple[bool, str]:
-    """Verify every digest and prev_receipt_sha256 link across a receipt sequence."""
+def verify_receipt_chain(
+    receipts: list[DecisionReceipt],
+    *,
+    expected_head_sha256: str | None = None,
+) -> tuple[bool, str]:
+    """Verify every digest and prev_receipt_sha256 link across a receipt sequence.
+
+    Pass `expected_head_sha256` from an external checkpoint to detect newest-row
+    truncation across the receipt log.
+    """
     expected_prev = "GENESIS"
     for index, receipt in enumerate(receipts):
         if not verify_receipt_digest(receipt):
@@ -176,4 +191,10 @@ def verify_receipt_chain(receipts: list[DecisionReceipt]) -> tuple[bool, str]:
                 f"(expected prev={expected_prev[:12]}, got={receipt.prev_receipt_sha256[:12]}).",
             )
         expected_prev = receipt.receipt_sha256
+
+    if expected_head_sha256 is not None and not hmac.compare_digest(expected_prev, expected_head_sha256):
+        return (
+            False,
+            f"Head-truncation or anchor mismatch: head={expected_prev[:12]} != expected={expected_head_sha256[:12]}.",
+        )
     return True, f"Verified {len(receipts)} chained SHA-256 receipts."

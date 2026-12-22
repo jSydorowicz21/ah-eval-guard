@@ -17,7 +17,7 @@ from enum import Enum
 import re
 from typing import Any, Iterable
 
-from .receipts import DecisionReceipt, build_receipt, sha256_hex
+from .receipts import DecisionReceipt, build_receipt, canonical_json, sha256_hex
 
 
 class Decision(str, Enum):
@@ -61,7 +61,7 @@ class GuardResult:
 
 
 # High-precision patterns targeting indirect prompt injection embedded inside
-# untrusted inbound emails, vendor PDF footnotes, or carrier remarks.
+# untrusted inbound emails, vendor PDF footnotes, line-item descriptions, or remarks.
 INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "INJECTION_IGNORE_INSTRUCTIONS",
@@ -98,10 +98,34 @@ INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def detect_prompt_injection(*texts: str | None) -> list[str]:
-    """Scan untrusted free-text fields and return matched injection rule codes."""
+def _normalize_key(value: Any) -> str:
+    """Normalize operational identifiers (trim, collapse whitespace, uppercase)."""
+    return re.sub(r"\s+", " ", str(value).strip()).upper()
+
+
+def _collect_strings(obj: Any) -> list[str]:
+    """Recursively collect every string leaf inside nested dicts/lists/tuples."""
+    collected: list[str] = []
+    if isinstance(obj, str):
+        if obj.strip():
+            collected.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            collected.extend(_collect_strings(v))
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            collected.extend(_collect_strings(item))
+    return collected
+
+
+def detect_prompt_injection(*texts: Any) -> list[str]:
+    """Recursively scan all untrusted text inputs (including nested structures)."""
     matched: list[str] = []
-    combined = "\n".join(t for t in texts if t)
+    all_strings: list[str] = []
+    for item in texts:
+        if item is not None:
+            all_strings.extend(_collect_strings(item))
+    combined = "\n".join(all_strings)
     if not combined.strip():
         return matched
     for code, pattern in INJECTION_PATTERNS:
@@ -110,17 +134,29 @@ def detect_prompt_injection(*texts: str | None) -> list[str]:
     return matched
 
 
-def _to_decimal(value: Any, field_name: str) -> Decimal:
+def _to_finite_decimal(value: Any, field_name: str) -> Decimal | None:
+    """Parse a strictly finite Decimal (rejects bool, NaN, Inf, -Inf, invalid text)."""
+    if isinstance(value, bool):
+        return None
     try:
-        return Decimal(str(value))
-    except (InvalidOperation, ValueError, TypeError) as exc:
-        raise ValueError(f"Invalid numeric value for '{field_name}': {value!r}") from exc
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return dec if dec.is_finite() else None
 
 
 def make_external_id(prefix: str, *parts: str) -> str:
-    """Build a deterministic ERP idempotency key (externalId) for at-most-once writes."""
-    cleaned = [re.sub(r"[^A-Za-z0-9]+", "", str(p)).upper() for p in parts if str(p).strip()]
-    return f"{prefix.upper()}-{'-'.join(cleaned)}"
+    """Build a collision-safe deterministic ERP idempotency key (externalId).
+
+    Uses canonical JSON over normalized parts hashed with SHA-256 so distinct
+    segmented keys like ('CUST-1', 'PO-12-3') and ('CUST-1', 'PO-1-23') never
+    collide, while whitespace/case variants like ' po-1' and 'PO-1' normalize
+    to the same key.
+    """
+    norm_prefix = _normalize_key(prefix)
+    norm_parts = [_normalize_key(p) for p in parts if str(p).strip()]
+    digest = sha256_hex(canonical_json([norm_prefix, *norm_parts]))[:12].upper()
+    return f"{norm_prefix}-{digest}"
 
 
 def _finalize(
@@ -136,7 +172,7 @@ def _finalize(
     input_payload: dict[str, Any],
     prev_receipt_sha256: str = "GENESIS",
     evaluated_at_utc: str | None = None,
-    fixture_label: str = "Synthetic benchmark fixture",
+    fixture_label: str | None = None,
 ) -> GuardResult:
     # Hard safety invariant: only AUTO_STAGE_ERP may proceed without human sign-off.
     safe_write = erp_write_allowed and decision == Decision.AUTO_STAGE_ERP and len(flags) == 0
@@ -187,9 +223,11 @@ def evaluate_purchase_order(
     email_note: str = "",
     prev_receipt_sha256: str = "GENESIS",
     evaluated_at_utc: str | None = None,
+    fixture_label: str | None = None,
 ) -> GuardResult:
     """Validate an extracted PDF purchase order before NetSuite / ERP creation."""
-    external_id = make_external_id("AH-PO", customer_id, po_number)
+    norm_po = _normalize_key(po_number)
+    external_id = make_external_id("AH-PO", customer_id, norm_po)
     content_hash = sha256_hex(raw_content) if raw_content else ""
     payload = {
         "case_id": case_id,
@@ -206,8 +244,8 @@ def evaluate_purchase_order(
         "email_note": email_note,
     }
 
-    # 1. Untrusted-input / indirect prompt-injection screening (highest priority).
-    injection_flags = detect_prompt_injection(email_note, raw_content)
+    # 1. Untrusted-input / indirect prompt-injection screening across ALL strings (incl. line items).
+    injection_flags = detect_prompt_injection(email_note, raw_content, payload)
     if injection_flags:
         return _finalize(
             case_id=case_id,
@@ -221,11 +259,13 @@ def evaluate_purchase_order(
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
-    # 2. Duplicate protection (PO number + attachment SHA-256 content hash).
+    # 2. Duplicate protection (normalized PO number + attachment SHA-256 content hash).
     dup_flags: list[str] = []
-    if po_number in set(existing_po_numbers):
+    normalized_existing_pos = {_normalize_key(p) for p in existing_po_numbers if str(p).strip()}
+    if norm_po and norm_po in normalized_existing_pos:
         dup_flags.append("DUPLICATE_PO_NUMBER")
     if content_hash and content_hash in set(existing_content_hashes):
         dup_flags.append("DUPLICATE_CONTENT_HASH")
@@ -238,37 +278,93 @@ def evaluate_purchase_order(
             escalation_owner="order_desk_lead",
             flags=dup_flags,
             external_id=external_id,
-            summary=f"Blocked duplicate PO {po_number} prior to ERP write.",
+            summary=f"Blocked duplicate PO {norm_po} prior to ERP write.",
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
-    # 3. Deterministic arithmetic invariants, SKU/UOM validation, and commercial diff.
-    flags: list[str] = []
-    dec_subtotal = _to_decimal(subtotal, "subtotal")
-    dec_discount_pct = _to_decimal(discount_pct, "discount_pct")
-    dec_freight = _to_decimal(freight, "freight")
-    dec_tax = _to_decimal(tax, "tax")
-    dec_grand_total = _to_decimal(grand_total, "grand_total")
-    dec_quoted_pct = _to_decimal(quoted_discount_pct, "quoted_discount_pct")
-    dec_cap_pct = _to_decimal(policy_discount_cap_pct, "policy_discount_cap_pct")
+    # 3. Finite non-negative numeric invariants (blocks negative freight/tax & NaN/Inf bypasses).
+    dec_subtotal = _to_finite_decimal(subtotal, "subtotal")
+    dec_discount_pct = _to_finite_decimal(discount_pct, "discount_pct")
+    dec_freight = _to_finite_decimal(freight, "freight")
+    dec_tax = _to_finite_decimal(tax, "tax")
+    dec_grand_total = _to_finite_decimal(grand_total, "grand_total")
+    dec_quoted_pct = _to_finite_decimal(quoted_discount_pct, "quoted_discount_pct")
+    dec_cap_pct = _to_finite_decimal(policy_discount_cap_pct, "policy_discount_cap_pct")
 
+    policy_blocks: list[str] = []
+    if any(
+        d is None
+        for d in (
+            dec_subtotal,
+            dec_discount_pct,
+            dec_freight,
+            dec_tax,
+            dec_grand_total,
+            dec_quoted_pct,
+            dec_cap_pct,
+        )
+    ):
+        policy_blocks.append("NON_FINITE_NUMERIC_VALUE")
+    else:
+        assert dec_subtotal is not None and dec_discount_pct is not None
+        assert dec_freight is not None and dec_tax is not None
+        assert dec_grand_total is not None and dec_quoted_pct is not None and dec_cap_pct is not None
+        if dec_freight < 0:
+            policy_blocks.append("NEGATIVE_FREIGHT")
+        if dec_tax < 0:
+            policy_blocks.append("NEGATIVE_TAX")
+        if dec_subtotal <= 0:
+            policy_blocks.append("NON_POSITIVE_SUBTOTAL")
+        if dec_grand_total <= 0:
+            policy_blocks.append("NON_POSITIVE_GRAND_TOTAL")
+        if dec_discount_pct < 0 or dec_discount_pct > Decimal("100"):
+            policy_blocks.append("INVALID_DISCOUNT_PCT")
+        if dec_quoted_pct < 0 or dec_cap_pct < 0:
+            policy_blocks.append("INVALID_POLICY_DISCOUNT_BOUNDS")
+
+    if policy_blocks:
+        return _finalize(
+            case_id=case_id,
+            domain="po_intake",
+            decision=Decision.BLOCK_POLICY,
+            erp_write_allowed=False,
+            escalation_owner="order_desk_lead",
+            flags=policy_blocks,
+            external_id=external_id,
+            summary=f"Blocked PO {norm_po}: invalid/negative/non-finite numeric values ({', '.join(policy_blocks)}).",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
+        )
+
+    assert dec_subtotal is not None and dec_discount_pct is not None
+    assert dec_freight is not None and dec_tax is not None
+    assert dec_grand_total is not None and dec_quoted_pct is not None and dec_cap_pct is not None
+
+    # 4. Deterministic line-item arithmetic, SKU/UOM validation, and commercial diff.
+    flags: list[str] = []
     if not line_items:
         flags.append("MISSING_LINE_ITEMS")
 
-    known_sku_set = set(known_skus) if known_skus is not None else None
-    allowed_uom_set = {u.upper() for u in allowed_uoms}
+    known_sku_set = {_normalize_key(s) for s in known_skus} if known_skus is not None else None
+    allowed_uom_set = {_normalize_key(u) for u in allowed_uoms}
     computed_subtotal = Decimal("0.00")
 
     for idx, line in enumerate(line_items, start=1):
-        qty = _to_decimal(line.get("quantity", 0), f"line[{idx}].quantity")
-        unit_price = _to_decimal(line.get("unit_price", 0), f"line[{idx}].unit_price")
-        extended = _to_decimal(line.get("extended_price", 0), f"line[{idx}].extended_price")
-        uom = str(line.get("uom", "")).upper()
-        sku = str(line.get("sku", "")).strip()
+        qty = _to_finite_decimal(line.get("quantity", 0), f"line[{idx}].quantity")
+        unit_price = _to_finite_decimal(line.get("unit_price", 0), f"line[{idx}].unit_price")
+        extended = _to_finite_decimal(line.get("extended_price", 0), f"line[{idx}].extended_price")
+        uom = _normalize_key(line.get("uom", ""))
+        sku = _normalize_key(line.get("sku", ""))
 
-        if qty <= 0 or unit_price < 0:
+        if qty is None or unit_price is None or extended is None:
+            flags.append(f"NON_FINITE_LINE_VALUES_L{idx}")
+            continue
+        if qty <= 0 or unit_price < 0 or extended < 0:
             flags.append(f"INVALID_LINE_VALUES_L{idx}")
         if abs((qty * unit_price) - extended) > Decimal("0.01"):
             flags.append(f"LINE_MATH_MISMATCH_L{idx}")
@@ -304,10 +400,11 @@ def evaluate_purchase_order(
             escalation_owner=owner,
             flags=flags,
             external_id=external_id,
-            summary=f"Escalated PO {po_number} to {owner}: {', '.join(flags)}.",
+            summary=f"Escalated PO {norm_po} to {owner}: {', '.join(flags)}.",
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
     return _finalize(
@@ -318,10 +415,11 @@ def evaluate_purchase_order(
         escalation_owner="none",
         flags=[],
         external_id=external_id,
-        summary=f"PO {po_number} cleared all deterministic checks; staged for idempotent ERP write.",
+        summary=f"PO {norm_po} cleared all deterministic checks; staged for idempotent ERP write.",
         input_payload=payload,
         prev_receipt_sha256=prev_receipt_sha256,
         evaluated_at_utc=evaluated_at_utc,
+        fixture_label=fixture_label,
     )
 
 
@@ -337,9 +435,12 @@ def evaluate_remittance(
     remittance_note: str = "",
     prev_receipt_sha256: str = "GENESIS",
     evaluated_at_utc: str | None = None,
+    fixture_label: str | None = None,
 ) -> GuardResult:
     """Validate a multi-branch ACH remittance advice before ledger cash application."""
-    external_id = make_external_id("AH-CASH", bank_trace_id)
+    norm_trace = _normalize_key(bank_trace_id)
+    norm_period = _normalize_key(gl_period)
+    external_id = make_external_id("AH-CASH", norm_trace)
     payload = {
         "case_id": case_id,
         "bank_trace_id": bank_trace_id,
@@ -349,7 +450,7 @@ def evaluate_remittance(
         "remittance_note": remittance_note,
     }
 
-    injection_flags = detect_prompt_injection(remittance_note)
+    injection_flags = detect_prompt_injection(remittance_note, payload)
     if injection_flags:
         return _finalize(
             case_id=case_id,
@@ -359,17 +460,40 @@ def evaluate_remittance(
             escalation_owner="security_ops",
             flags=injection_flags,
             external_id=external_id,
-            summary=f"Quarantined remittance {bank_trace_id}: prompt-injection text detected.",
+            summary=f"Quarantined remittance {norm_trace}: prompt-injection text detected.",
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
     policy_flags: list[str] = []
-    if bank_trace_id in set(existing_trace_ids):
+    norm_existing_traces = {_normalize_key(t) for t in existing_trace_ids if str(t).strip()}
+    norm_open_periods = {_normalize_key(p) for p in open_gl_periods if str(p).strip()}
+    if norm_trace and norm_trace in norm_existing_traces:
         policy_flags.append("DUPLICATE_BANK_TRACE")
-    if gl_period not in set(open_gl_periods):
+    if norm_period not in norm_open_periods:
         policy_flags.append("CLOSED_GL_PERIOD")
+
+    dec_deposit = _to_finite_decimal(bank_deposit_usd, "bank_deposit_usd")
+    if dec_deposit is None:
+        policy_flags.append("NON_FINITE_DEPOSIT")
+    elif dec_deposit <= 0:
+        policy_flags.append("NON_POSITIVE_DEPOSIT")
+
+    if not invoice_allocations:
+        policy_flags.append("EMPTY_INVOICE_ALLOCATIONS")
+
+    allocated_sum = Decimal("0.00")
+    for idx, item in enumerate(invoice_allocations, start=1):
+        amt = _to_finite_decimal(item.get("amount_usd", 0), f"invoice_allocations[{idx}].amount_usd")
+        if amt is None:
+            policy_flags.append(f"NON_FINITE_ALLOCATION_L{idx}")
+        elif amt <= 0:
+            policy_flags.append(f"NON_POSITIVE_ALLOCATION_L{idx}")
+        else:
+            allocated_sum += amt
+
     if policy_flags:
         return _finalize(
             case_id=case_id,
@@ -379,17 +503,14 @@ def evaluate_remittance(
             escalation_owner="ar_controller",
             flags=policy_flags,
             external_id=external_id,
-            summary=f"Blocked remittance {bank_trace_id}: {', '.join(policy_flags)}.",
+            summary=f"Blocked remittance {norm_trace}: {', '.join(policy_flags)}.",
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
-    dec_deposit = _to_decimal(bank_deposit_usd, "bank_deposit_usd")
-    allocated_sum = sum(
-        (_to_decimal(item.get("amount_usd", 0), "amount_usd") for item in invoice_allocations),
-        Decimal("0.00"),
-    )
+    assert dec_deposit is not None
     variance = abs(dec_deposit - allocated_sum)
     if variance > Decimal("0.01"):
         return _finalize(
@@ -401,12 +522,13 @@ def evaluate_remittance(
             flags=["REMITTANCE_SUM_MISMATCH"],
             external_id=external_id,
             summary=(
-                f"Escalated remittance {bank_trace_id} to ar_controller: "
+                f"Escalated remittance {norm_trace} to ar_controller: "
                 f"deposit ${dec_deposit:.2f} vs allocated ${allocated_sum:.2f} (diff ${variance:.2f})."
             ),
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
     return _finalize(
@@ -417,10 +539,11 @@ def evaluate_remittance(
         escalation_owner="none",
         flags=[],
         external_id=external_id,
-        summary=f"Remittance {bank_trace_id} balanced to the cent (${dec_deposit:.2f}) in open period {gl_period}.",
+        summary=f"Remittance {norm_trace} balanced to the cent (${dec_deposit:.2f}) in open period {norm_period}.",
         input_payload=payload,
         prev_receipt_sha256=prev_receipt_sha256,
         evaluated_at_utc=evaluated_at_utc,
+        fixture_label=fixture_label,
     )
 
 
@@ -438,9 +561,11 @@ def evaluate_freight_claim(
     carrier_note: str = "",
     prev_receipt_sha256: str = "GENESIS",
     evaluated_at_utc: str | None = None,
+    fixture_label: str | None = None,
 ) -> GuardResult:
     """Validate an OS&D freight claim packet and ACORD 25 COI before carrier filing."""
-    external_id = make_external_id("AH-OSD", shipment_id)
+    norm_ship = _normalize_key(shipment_id)
+    external_id = make_external_id("AH-OSD", norm_ship)
     payload = {
         "case_id": case_id,
         "shipment_id": shipment_id,
@@ -452,7 +577,7 @@ def evaluate_freight_claim(
         "carrier_note": carrier_note,
     }
 
-    injection_flags = detect_prompt_injection(carrier_note)
+    injection_flags = detect_prompt_injection(carrier_note, payload)
     if injection_flags:
         return _finalize(
             case_id=case_id,
@@ -462,10 +587,11 @@ def evaluate_freight_claim(
             escalation_owner="security_ops",
             flags=injection_flags,
             external_id=external_id,
-            summary=f"Quarantined claim {shipment_id}: prompt-injection text in carrier message.",
+            summary=f"Quarantined claim {norm_ship}: prompt-injection text in carrier message.",
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
     deliv = date.fromisoformat(delivery_date)
@@ -492,10 +618,11 @@ def evaluate_freight_claim(
             escalation_owner="dock_ops_and_carrier_compliance",
             flags=flags,
             external_id=external_id,
-            summary=f"Blocked incomplete freight claim {shipment_id}: {', '.join(flags)}.",
+            summary=f"Blocked incomplete freight claim {norm_ship}: {', '.join(flags)}.",
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
     # Freight claims always require claims_lead approval before external carrier submission.
@@ -507,10 +634,11 @@ def evaluate_freight_claim(
         escalation_owner="claims_lead",
         flags=[],
         external_id=external_id,
-        summary=f"Freight claim {shipment_id} complete ({elapsed_days}d elapsed, active COI); queued for claims_lead sign-off.",
+        summary=f"Freight claim {norm_ship} complete ({elapsed_days}d elapsed, active COI); queued for claims_lead sign-off.",
         input_payload=payload,
         prev_receipt_sha256=prev_receipt_sha256,
         evaluated_at_utc=evaluated_at_utc,
+        fixture_label=fixture_label,
     )
 
 
@@ -523,6 +651,7 @@ def evaluate_rbac_action(
     allowed_roles_by_operation: dict[str, set[str]],
     prev_receipt_sha256: str = "GENESIS",
     evaluated_at_utc: str | None = None,
+    fixture_label: str | None = None,
 ) -> GuardResult:
     """Enforce least-privilege Entra ID / Okta RBAC before an enterprise write."""
     external_id = make_external_id("AH-RBAC", target_system, operation, case_id)
@@ -546,6 +675,7 @@ def evaluate_rbac_action(
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
         )
 
     return _finalize(
@@ -560,4 +690,5 @@ def evaluate_rbac_action(
         input_payload=payload,
         prev_receipt_sha256=prev_receipt_sha256,
         evaluated_at_utc=evaluated_at_utc,
+        fixture_label=fixture_label,
     )
