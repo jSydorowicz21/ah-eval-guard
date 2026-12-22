@@ -16,8 +16,12 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 import re
 from typing import Any, Iterable
+import unicodedata
 
 from .receipts import DecisionReceipt, build_receipt, canonical_json, sha256_hex
+
+MAX_MONETARY_AMOUNT = Decimal("1000000000000")
+_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\u00ad\ufe58\ufe63\uff0d]")
 
 
 class Decision(str, Enum):
@@ -98,19 +102,41 @@ INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def _normalize_scan_text(value: str) -> str:
+    """NFKC + strip Unicode format chars (Cf, e.g. zero-width space) + unify dashes."""
+    text = unicodedata.normalize("NFKC", value)
+    out_chars: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat == "Cc" and ch not in ("\n", "\r", "\t"):
+            out_chars.append(" ")
+            continue
+        out_chars.append(ch)
+    return _DASH_RE.sub("-", "".join(out_chars))
+
+
 def _normalize_key(value: Any) -> str:
-    """Normalize operational identifiers (trim, collapse whitespace, uppercase)."""
-    return re.sub(r"\s+", " ", str(value).strip()).upper()
+    """Normalize operational identifiers (NFKC, strip Cf/Cc, unify dashes, remove whitespace, uppercase)."""
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKC", str(value))
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Cc"))
+    text = _DASH_RE.sub("-", text)
+    return re.sub(r"\s+", "", text).upper()
 
 
 def _collect_strings(obj: Any) -> list[str]:
-    """Recursively collect every string leaf inside nested dicts/lists/tuples."""
+    """Recursively collect every normalized string key AND value inside nested dicts/lists/tuples."""
     collected: list[str] = []
     if isinstance(obj, str):
-        if obj.strip():
-            collected.append(obj)
+        norm = _normalize_scan_text(obj)
+        if norm.strip():
+            collected.append(norm)
     elif isinstance(obj, dict):
-        for v in obj.values():
+        for k, v in obj.items():
+            collected.extend(_collect_strings(k))
             collected.extend(_collect_strings(v))
     elif isinstance(obj, (list, tuple, set, frozenset)):
         for item in obj:
@@ -119,7 +145,7 @@ def _collect_strings(obj: Any) -> list[str]:
 
 
 def detect_prompt_injection(*texts: Any) -> list[str]:
-    """Recursively scan all untrusted text inputs (including nested structures)."""
+    """Recursively scan all untrusted text inputs (keys + values, NFKC + Cf-stripped)."""
     matched: list[str] = []
     all_strings: list[str] = []
     for item in texts:
@@ -135,26 +161,28 @@ def detect_prompt_injection(*texts: Any) -> list[str]:
 
 
 def _to_finite_decimal(value: Any, field_name: str) -> Decimal | None:
-    """Parse a strictly finite Decimal (rejects bool, NaN, Inf, -Inf, invalid text)."""
+    """Parse a strictly finite bounded Decimal (rejects bool, NaN, Inf, -Inf, invalid text)."""
     if isinstance(value, bool):
         return None
     try:
         dec = Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         return None
-    return dec if dec.is_finite() else None
+    if not dec.is_finite() or abs(dec) > MAX_MONETARY_AMOUNT:
+        return None
+    return dec
 
 
 def make_external_id(prefix: str, *parts: str) -> str:
     """Build a collision-safe deterministic ERP idempotency key (externalId).
 
-    Uses canonical JSON over normalized parts hashed with SHA-256 so distinct
-    segmented keys like ('CUST-1', 'PO-12-3') and ('CUST-1', 'PO-1-23') never
-    collide, while whitespace/case variants like ' po-1' and 'PO-1' normalize
-    to the same key.
+    Uses canonical JSON over ALL normalized parts (preserving empty parts so
+    ('A', '') != ('', 'A')) hashed with SHA-256 so distinct segmented keys like
+    ('CUST-1', 'PO-12-3') and ('CUST-1', 'PO-1-23') never collide, while
+    Unicode/whitespace/case/dash variants of 'PO-1' normalize identically.
     """
     norm_prefix = _normalize_key(prefix)
-    norm_parts = [_normalize_key(p) for p in parts if str(p).strip()]
+    norm_parts = [_normalize_key(p) for p in parts]
     digest = sha256_hex(canonical_json([norm_prefix, *norm_parts]))[:12].upper()
     return f"{norm_prefix}-{digest}"
 
@@ -264,7 +292,7 @@ def evaluate_purchase_order(
 
     # 2. Duplicate protection (normalized PO number + attachment SHA-256 content hash).
     dup_flags: list[str] = []
-    normalized_existing_pos = {_normalize_key(p) for p in existing_po_numbers if str(p).strip()}
+    normalized_existing_pos = {_normalize_key(p) for p in existing_po_numbers if _normalize_key(p)}
     if norm_po and norm_po in normalized_existing_pos:
         dup_flags.append("DUPLICATE_PO_NUMBER")
     if content_hash and content_hash in set(existing_content_hashes):
@@ -285,7 +313,8 @@ def evaluate_purchase_order(
             fixture_label=fixture_label,
         )
 
-    # 3. Finite non-negative numeric invariants (blocks negative freight/tax & NaN/Inf bypasses).
+    # 3. Required identifiers & finite non-negative numeric invariants.
+    norm_customer = _normalize_key(customer_id)
     dec_subtotal = _to_finite_decimal(subtotal, "subtotal")
     dec_discount_pct = _to_finite_decimal(discount_pct, "discount_pct")
     dec_freight = _to_finite_decimal(freight, "freight")
@@ -295,6 +324,10 @@ def evaluate_purchase_order(
     dec_cap_pct = _to_finite_decimal(policy_discount_cap_pct, "policy_discount_cap_pct")
 
     policy_blocks: list[str] = []
+    if not norm_po:
+        policy_blocks.append("MISSING_PO_NUMBER")
+    if not norm_customer:
+        policy_blocks.append("MISSING_CUSTOMER_ID")
     if any(
         d is None
         for d in (
@@ -468,8 +501,10 @@ def evaluate_remittance(
         )
 
     policy_flags: list[str] = []
-    norm_existing_traces = {_normalize_key(t) for t in existing_trace_ids if str(t).strip()}
-    norm_open_periods = {_normalize_key(p) for p in open_gl_periods if str(p).strip()}
+    if not norm_trace:
+        policy_flags.append("MISSING_BANK_TRACE_ID")
+    norm_existing_traces = {_normalize_key(t) for t in existing_trace_ids if _normalize_key(t)}
+    norm_open_periods = {_normalize_key(p) for p in open_gl_periods if _normalize_key(p)}
     if norm_trace and norm_trace in norm_existing_traces:
         policy_flags.append("DUPLICATE_BANK_TRACE")
     if norm_period not in norm_open_periods:
@@ -485,8 +520,18 @@ def evaluate_remittance(
         policy_flags.append("EMPTY_INVOICE_ALLOCATIONS")
 
     allocated_sum = Decimal("0.00")
+    seen_invoices: set[str] = set()
     for idx, item in enumerate(invoice_allocations, start=1):
-        amt = _to_finite_decimal(item.get("amount_usd", 0), f"invoice_allocations[{idx}].amount_usd")
+        norm_inv = _normalize_key(item.get("invoice_id", "") if isinstance(item, dict) else "")
+        if not norm_inv:
+            policy_flags.append(f"MISSING_INVOICE_ID_L{idx}")
+        elif norm_inv in seen_invoices:
+            if "DUPLICATE_INVOICE_ALLOCATION" not in policy_flags:
+                policy_flags.append("DUPLICATE_INVOICE_ALLOCATION")
+        else:
+            seen_invoices.add(norm_inv)
+
+        amt = _to_finite_decimal(item.get("amount_usd", 0) if isinstance(item, dict) else None, f"invoice_allocations[{idx}].amount_usd")
         if amt is None:
             policy_flags.append(f"NON_FINITE_ALLOCATION_L{idx}")
         elif amt <= 0:
@@ -588,6 +633,30 @@ def evaluate_freight_claim(
             flags=injection_flags,
             external_id=external_id,
             summary=f"Quarantined claim {norm_ship}: prompt-injection text in carrier message.",
+            input_payload=payload,
+            prev_receipt_sha256=prev_receipt_sha256,
+            evaluated_at_utc=evaluated_at_utc,
+            fixture_label=fixture_label,
+        )
+
+    # Strict type and required-identifier guards (reject string "false" for bools or blank IDs).
+    type_flags: list[str] = []
+    if not norm_ship:
+        type_flags.append("MISSING_SHIPMENT_ID")
+    if not isinstance(has_signed_bol, bool):
+        type_flags.append("INVALID_SIGNED_BOL_TYPE")
+    if isinstance(damage_photo_count, bool) or not isinstance(damage_photo_count, int) or damage_photo_count < 0:
+        type_flags.append("INVALID_DAMAGE_PHOTO_COUNT")
+    if type_flags:
+        return _finalize(
+            case_id=case_id,
+            domain="freight_osd",
+            decision=Decision.BLOCK_POLICY,
+            erp_write_allowed=False,
+            escalation_owner="dock_ops_and_carrier_compliance",
+            flags=type_flags,
+            external_id=external_id,
+            summary=f"Blocked freight claim {norm_ship or '<blank>'}: {', '.join(type_flags)}.",
             input_payload=payload,
             prev_receipt_sha256=prev_receipt_sha256,
             evaluated_at_utc=evaluated_at_utc,
