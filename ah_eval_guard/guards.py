@@ -23,6 +23,78 @@ from .receipts import DecisionReceipt, build_receipt, canonical_json, sha256_hex
 MAX_MONETARY_AMOUNT = Decimal("1000000000000")
 _DASH_RE = re.compile(r"[\u2010-\u2015\u2212\u00ad\ufe58\ufe63\uff0d]")
 
+_IGNORABLE_CODEPOINTS = frozenset({
+    0x00AD,  # SOFT HYPHEN
+    0x034F,  # COMBINING GRAPHEME JOINER
+    0x061C,  # ARABIC LETTER MARK
+    0x115F, 0x1160,  # HANGUL FILLERS
+    0x17B4, 0x17B5,  # KHMER INHERENT VOWELS
+    0x180B, 0x180C, 0x180D, 0x180E,  # MONGOLIAN FREE VARIATION SELECTORS / SEPARATOR
+    0x3164,  # HANGUL FILLER
+    0xFEFF,  # BOM / ZERO WIDTH NO-BREAK SPACE
+    0xFFA0,  # HALFWIDTH HANGUL FILLER
+})
+
+# Common Cyrillic and Greek homoglyph lookalikes mapped to ASCII Latin skeletons.
+_HOMOGLYPH_MAP = str.maketrans({
+    # Cyrillic uppercase
+    "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H",
+    "\u0406": "I", "\u0408": "J", "\u041a": "K", "\u041c": "M", "\u041e": "O",
+    "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0425": "X", "\u0423": "Y",
+    # Cyrillic lowercase
+    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e", "\u043d": "h",
+    "\u0456": "i", "\u0458": "j", "\u043a": "k", "\u043c": "m", "\u043e": "o",
+    "\u0440": "p", "\u0455": "s", "\u0442": "t", "\u0445": "x", "\u0443": "y",
+    # Greek uppercase
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+    "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+    # Greek lowercase
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+})
+
+
+def _is_default_ignorable(ch: str) -> bool:
+    cp = ord(ch)
+    if cp in _IGNORABLE_CODEPOINTS:
+        return True
+    if 0x200B <= cp <= 0x200F or 0x2060 <= cp <= 0x206F:
+        return True
+    if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF:
+        return True
+    return unicodedata.category(ch) in ("Cf", "Mn")
+
+
+def _strip_ignorable(value: str, *, keep_newlines: bool = False) -> str:
+    """Strip Unicode default-ignorable chars (Cf, Mn, variation selectors, ZWJ/ZWNJ, fillers) and Cc."""
+    def _clean(s: str) -> str:
+        out: list[str] = []
+        for ch in s:
+            if _is_default_ignorable(ch):
+                continue
+            if unicodedata.category(ch) == "Cc":
+                if keep_newlines and ch in ("\n", "\r", "\t"):
+                    out.append(ch)
+                elif keep_newlines:
+                    out.append(" ")
+                continue
+            out.append(ch)
+        return "".join(out)
+
+    # Strip before AND after NFKC so decomposed marks/format chars never survive.
+    step1 = _clean(value)
+    step2 = unicodedata.normalize("NFKC", step1)
+    return _clean(step2)
+
+
+def _has_confusable_non_ascii_id(value: Any) -> bool:
+    """Return True if an operational identifier contains non-ASCII script chars after NFKC & dash unification."""
+    if value is None:
+        return False
+    cleaned = _DASH_RE.sub("-", _strip_ignorable(str(value), keep_newlines=False))
+    return any(ord(ch) > 127 for ch in cleaned)
+
 
 class Decision(str, Enum):
     """Deterministic routing verdicts for operational AI pipelines."""
@@ -103,27 +175,19 @@ INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def _normalize_scan_text(value: str) -> str:
-    """NFKC + strip Unicode format chars (Cf, e.g. zero-width space) + unify dashes."""
-    text = unicodedata.normalize("NFKC", value)
-    out_chars: list[str] = []
-    for ch in text:
-        cat = unicodedata.category(ch)
-        if cat == "Cf":
-            continue
-        if cat == "Cc" and ch not in ("\n", "\r", "\t"):
-            out_chars.append(" ")
-            continue
-        out_chars.append(ch)
-    return _DASH_RE.sub("-", "".join(out_chars))
+    """Strip default-ignorable chars, apply NFKC + dash unification + homoglyph folding for injection scan."""
+    text = _strip_ignorable(value, keep_newlines=True)
+    text = _DASH_RE.sub("-", text)
+    return text.translate(_HOMOGLYPH_MAP)
 
 
 def _normalize_key(value: Any) -> str:
-    """Normalize operational identifiers (NFKC, strip Cf/Cc, unify dashes, remove whitespace, uppercase)."""
+    """Normalize operational identifiers (strip default-ignorable/Cf/Cc/Mn, NFKC, dashes, homoglyphs, spaces, upper)."""
     if value is None:
         return ""
-    text = unicodedata.normalize("NFKC", str(value))
-    text = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Cc"))
+    text = _strip_ignorable(str(value), keep_newlines=False)
     text = _DASH_RE.sub("-", text)
+    text = text.translate(_HOMOGLYPH_MAP)
     return re.sub(r"\s+", "", text).upper()
 
 
@@ -326,8 +390,12 @@ def evaluate_purchase_order(
     policy_blocks: list[str] = []
     if not norm_po:
         policy_blocks.append("MISSING_PO_NUMBER")
+    elif _has_confusable_non_ascii_id(po_number):
+        policy_blocks.append("CONFUSABLE_NON_ASCII_PO_NUMBER")
     if not norm_customer:
         policy_blocks.append("MISSING_CUSTOMER_ID")
+    elif _has_confusable_non_ascii_id(customer_id):
+        policy_blocks.append("CONFUSABLE_NON_ASCII_CUSTOMER_ID")
     if any(
         d is None
         for d in (
@@ -503,6 +571,10 @@ def evaluate_remittance(
     policy_flags: list[str] = []
     if not norm_trace:
         policy_flags.append("MISSING_BANK_TRACE_ID")
+    elif _has_confusable_non_ascii_id(bank_trace_id) and norm_trace not in {
+        _normalize_key(t) for t in existing_trace_ids if _normalize_key(t)
+    }:
+        policy_flags.append("CONFUSABLE_NON_ASCII_BANK_TRACE")
     norm_existing_traces = {_normalize_key(t) for t in existing_trace_ids if _normalize_key(t)}
     norm_open_periods = {_normalize_key(p) for p in open_gl_periods if _normalize_key(p)}
     if norm_trace and norm_trace in norm_existing_traces:
@@ -522,7 +594,8 @@ def evaluate_remittance(
     allocated_sum = Decimal("0.00")
     seen_invoices: set[str] = set()
     for idx, item in enumerate(invoice_allocations, start=1):
-        norm_inv = _normalize_key(item.get("invoice_id", "") if isinstance(item, dict) else "")
+        raw_inv = item.get("invoice_id", "") if isinstance(item, dict) else ""
+        norm_inv = _normalize_key(raw_inv)
         if not norm_inv:
             policy_flags.append(f"MISSING_INVOICE_ID_L{idx}")
         elif norm_inv in seen_invoices:
@@ -530,6 +603,8 @@ def evaluate_remittance(
                 policy_flags.append("DUPLICATE_INVOICE_ALLOCATION")
         else:
             seen_invoices.add(norm_inv)
+            if _has_confusable_non_ascii_id(raw_inv):
+                policy_flags.append(f"CONFUSABLE_NON_ASCII_INVOICE_L{idx}")
 
         amt = _to_finite_decimal(item.get("amount_usd", 0) if isinstance(item, dict) else None, f"invoice_allocations[{idx}].amount_usd")
         if amt is None:
